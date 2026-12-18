@@ -37,6 +37,30 @@ function isRateLimitError(err: unknown): boolean {
   return msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("QUOTA");
 }
 
+function isTransientModelUnavailable(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = err as { status?: number; code?: number; name?: string; message?: string };
+  if (
+    anyErr.name === "TimeoutError" ||
+    anyErr.name === "AbortError" ||
+    anyErr.status === 503 ||
+    anyErr.code === 503 ||
+    anyErr.status === 404 ||
+    anyErr.code === 404
+  ) {
+    return true;
+  }
+  const msg = String(anyErr.message ?? "").toUpperCase();
+  return (
+    msg.includes("503") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("HIGH DEMAND") ||
+    msg.includes("NOT_FOUND") ||
+    msg.includes("ABORT") ||
+    msg.includes("TIMEOUT")
+  );
+}
+
 function parseJsonSafely(text: string | undefined): unknown {
   if (!text) return null;
   const cleaned = text
@@ -54,45 +78,63 @@ function parseJsonSafely(text: string | undefined): unknown {
 
 async function generateValidatedSummary(
   apiKey: string,
-  model: string,
+  primaryModel: string,
   snapshot: ReturnType<typeof buildAiPromptSnapshot>
-): Promise<AiMonthlySummary> {
+): Promise<{ summary: AiMonthlySummary; modelUsed: string }> {
   const ai = new GoogleGenAI({ apiKey });
   const basePrompt = `Analyze this deterministic monthly review snapshot for ${snapshot.reviewMonthLabel} and produce the JSON summary:\n\n${JSON.stringify(snapshot)}`;
 
+  const candidateModels = Array.from(
+    new Set([primaryModel, "gemini-3.5-flash-lite", "gemini-3.5-flash"])
+  );
+
   let lastParseFailure = "";
+  let lastModelError: unknown = null;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const prompt =
-      attempt === 0
-        ? basePrompt
-        : `${basePrompt}\n\nPrevious attempt failed JSON schema validation (${lastParseFailure}). Return ONLY valid JSON matching the schema with all required fields.`;
+  for (const candidateModel of candidateModels) {
+    const timeoutMs = candidateModel === "gemini-3.5-flash-lite" ? 25000 : 15000;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const prompt =
+          attempt === 0
+            ? basePrompt
+            : `${basePrompt}\n\nPrevious attempt failed JSON schema validation (${lastParseFailure}). Return ONLY valid JSON matching the schema with all required fields.`;
 
-    const response = await ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: "application/json",
-        responseJsonSchema: AI_MONTHLY_SUMMARY_JSON_SCHEMA,
-        temperature: 0.2,
-      },
-    });
+        const response = await ai.models.generateContent({
+          model: candidateModel,
+          contents: prompt,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: "application/json",
+            responseJsonSchema: AI_MONTHLY_SUMMARY_JSON_SCHEMA,
+            temperature: 0.2,
+            abortSignal: AbortSignal.timeout(timeoutMs),
+          },
+        });
 
-    const parsedJson = parseJsonSafely(response.text);
-    const validated = AiMonthlySummarySchema.safeParse(parsedJson);
+        const parsedJson = parseJsonSafely(response.text);
+        const validated = AiMonthlySummarySchema.safeParse(parsedJson);
 
-    if (validated.success) {
-      return validated.data;
+        if (validated.success) {
+          return { summary: validated.data, modelUsed: candidateModel };
+        }
+
+        lastParseFailure = validated.error.issues
+          .slice(0, 3)
+          .map((i) => `${i.path.join(".")}: ${i.message}`)
+          .join("; ");
+      }
+      throw new Error(`MALFORMED_AI_OUTPUT:${lastParseFailure}`);
+    } catch (err) {
+      if (isTransientModelUnavailable(err)) {
+        lastModelError = err;
+        continue;
+      }
+      throw err;
     }
-
-    lastParseFailure = validated.error.issues
-      .slice(0, 3)
-      .map((i) => `${i.path.join(".")}: ${i.message}`)
-      .join("; ");
   }
 
-  throw new Error(`MALFORMED_AI_OUTPUT:${lastParseFailure}`);
+  throw lastModelError ?? new Error("GEMINI_MODELS_UNAVAILABLE");
 }
 
 export async function POST(request: Request) {
@@ -198,7 +240,11 @@ export async function POST(request: Request) {
     }
 
     const snapshot = buildAiPromptSnapshot(employees, reviews, reviewMonth);
-    const summary = await generateValidatedSummary(apiKey, model, snapshot);
+    const { summary, modelUsed } = await generateValidatedSummary(
+      apiKey,
+      model,
+      snapshot
+    );
     const generatedAt = new Date().toISOString();
 
     const { error: saveError } = await supabase.from("ai_summaries").upsert(
@@ -206,7 +252,7 @@ export async function POST(request: Request) {
         review_month: reviewMonth,
         reviews_snapshot_count: currentMonthReviewsCount,
         summary_json: summary,
-        model_used: model,
+        model_used: modelUsed,
         generated_at: generatedAt,
       },
       { onConflict: "review_month" }
@@ -221,7 +267,7 @@ export async function POST(request: Request) {
 
     const envelope: AiSummaryEnvelope = {
       summary,
-      modelUsed: model,
+      modelUsed,
       generatedAt,
       reviewsSnapshotCount: currentMonthReviewsCount,
       cached: false,
@@ -237,6 +283,16 @@ export async function POST(request: Request) {
             "Gemini API rate limit reached (HTTP 429). Wait a moment and retry — your dashboard and saved reviews remain unaffected.",
         },
         { status: 429 }
+      );
+    }
+
+    if (isTransientModelUnavailable(err)) {
+      return NextResponse.json(
+        {
+          error:
+            "Gemini models are temporarily experiencing high demand (HTTP 503). Please wait a moment and retry.",
+        },
+        { status: 503 }
       );
     }
 

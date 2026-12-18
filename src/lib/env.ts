@@ -11,13 +11,21 @@ export function isSupabaseConfigured(): boolean {
 
 export function getSupabaseConfig(): { url: string; secretKey: string } {
   assertServer();
-  const url = process.env.SUPABASE_URL?.trim();
+  const rawUrl = process.env.SUPABASE_URL?.trim();
   const secretKey = process.env.SUPABASE_SECRET_KEY?.trim();
 
-  if (!url || !secretKey) {
+  if (!rawUrl || !secretKey) {
     throw new Error(
       "Missing SUPABASE_URL or SUPABASE_SECRET_KEY environment variables."
     );
+  }
+
+  let url = rawUrl.replace(/\/+$/, "");
+  try {
+    // Normalize if someone pasted the full Data API URL (e.g. https://ref.supabase.co/rest/v1/)
+    url = new URL(rawUrl).origin;
+  } catch {
+    // Keep trimmed value if not a standard URL
   }
 
   return { url, secretKey };
