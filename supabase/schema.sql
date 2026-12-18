@@ -60,3 +60,9 @@ execute function public.set_updated_at();
 alter table public.employees enable row level security;
 alter table public.reviews enable row level security;
 alter table public.ai_summaries enable row level security;
+
+-- Ensure the server-side secret key role has full table privileges while anon/authenticated remain blocked by RLS
+grant usage on schema public to service_role;
+grant select, insert, update, delete on table public.employees to service_role;
+grant select, insert, update, delete on table public.reviews to service_role;
+grant select, insert, update, delete on table public.ai_summaries to service_role;
