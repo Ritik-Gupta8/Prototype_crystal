@@ -39,5 +39,6 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# local agent notes
+# local agent notes and submission docs
 AGENTS.md
+/docs/
