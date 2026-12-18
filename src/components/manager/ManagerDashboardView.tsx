@@ -104,10 +104,14 @@ export function ManagerDashboardView({ userName }: ManagerDashboardViewProps) {
     setAiLoading(true);
     setAiError(null);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 45000);
+
     try {
       const res = await fetch("/api/ai/monthly-summary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           reviewMonth: selectedMonth,
           forceRefresh,
@@ -124,9 +128,14 @@ export function ManagerDashboardView({ userName }: ManagerDashboardViewProps) {
       }
 
       setDashboard((prev) => (prev ? { ...prev, aiSummary: data } : prev));
-    } catch {
-      setAiError("Network error while contacting AI summary endpoint.");
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setAiError("AI analysis timed out after 45s. Please try again.");
+      } else {
+        setAiError("Network error while contacting AI summary endpoint.");
+      }
     } finally {
+      clearTimeout(timeoutId);
       setAiLoading(false);
     }
   }
